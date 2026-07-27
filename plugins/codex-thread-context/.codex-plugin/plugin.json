@@ -1,0 +1,27 @@
+{
+  "name": "codex-thread-context",
+  "version": "0.1.0+codex.20260727031730",
+  "description": "Merge Codex forks from chat and selectively load older local task context.",
+  "author": {
+    "name": "ctxgit contributors"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex Thread Context",
+    "shortDescription": "Merge forks and load context from older Codex tasks.",
+    "longDescription": "Adds a chat-driven online fork merge Skill plus a read-only MCP server and guided Skill for selectively loading local Codex task history.",
+    "developerName": "ctxgit contributors",
+    "category": "Productivity",
+    "capabilities": [
+      "Online fork merge",
+      "Context search",
+      "MCP server",
+      "Skills"
+    ],
+    "defaultPrompt": [
+      "Use $merge-current-fork to merge this fork into its main task.",
+      "Use $old-project-context to load relevant history from an older Codex project."
+    ]
+  },
+  "mcpServers": "./.mcp.json"
+}

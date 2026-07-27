@@ -1,0 +1,4 @@
+interface:
+  display_name: "Old Project Context"
+  short_description: "Bring prior Codex project context into a task"
+  default_prompt: "Use $old-project-context to load the relevant history from an older Codex project."

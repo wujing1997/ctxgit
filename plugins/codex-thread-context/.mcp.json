@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ctxgit-context": {
+      "command": "ctxgit",
+      "args": ["mcp"]
+    }
+  }
+}
