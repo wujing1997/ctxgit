@@ -5,6 +5,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from .ancestry import AncestryResolver, delta_turns, thread_history
 from .compatibility import inspect_rollout
 from .errors import JournalError, MergeConflictError, RolloutError
 from .journal import MergeJournal, sha256_file
@@ -13,8 +14,13 @@ from .paths import same_path
 from .rollout import (
     parse_rollout,
     record_ids,
-    records_contain_text,
+    record_subtype,
+    records_are_merge_control,
     sanitize_source_turn,
+    source_header_copy_issue,
+    source_turn_copy_issue,
+    task_turn_id,
+    visible_record,
     write_jsonl,
 )
 from .store import ThreadStore
@@ -23,16 +29,52 @@ from .store import ThreadStore
 def _common_prefix(target: list[TurnBlock], source: list[TurnBlock]) -> int:
     count = 0
     for target_turn, source_turn in zip(target, source):
-        if target_turn.fingerprint != source_turn.fingerprint:
-            break
-        same_identity = target_turn.turn_id == source_turn.turn_id
-        same_time = bool(target_turn.started_at) and (
-            target_turn.started_at == source_turn.started_at
-        )
-        if not same_identity and not same_time:
+        if (
+            target_turn.turn_id != source_turn.turn_id
+            or target_turn.fingerprint != source_turn.fingerprint
+            or target_turn.status != source_turn.status
+        ):
             break
         count += 1
     return count
+
+
+def _source_tail_issue(records: list[dict]) -> str | None:
+    safe_events = {
+        "token_count",
+        "thread_settings_applied",
+        "thread_rolled_back",
+        "agent_reasoning",
+        "patch_apply_end",
+    }
+    for record in records:
+        top_type = record.get("type")
+        subtype = record_subtype(record)
+        if top_type == "compacted" or (
+            top_type == "event_msg" and subtype == "context_compacted"
+        ):
+            return "source tail contains a branch compaction"
+        if visible_record(record):
+            return "source tail contains visible history outside a terminated turn"
+        if top_type in {"world_state", "turn_context"}:
+            continue
+        if top_type == "response_item" and subtype == "reasoning":
+            continue
+        if top_type == "event_msg" and subtype in safe_events:
+            continue
+        return f"source tail contains unsupported record {top_type!r}/{subtype!r}"
+    return None
+
+
+def _control_tail_prefix(records: list[dict], incomplete_turn_id: str) -> list[dict]:
+    for index, record in enumerate(records):
+        if (
+            record.get("type") == "event_msg"
+            and record_subtype(record) == "task_started"
+            and task_turn_id(record) == incomplete_turn_id
+        ):
+            return records[:index]
+    return records
 
 
 def _thread_git_mismatch(source: ThreadInfo, target: ThreadInfo) -> list[str]:
@@ -66,6 +108,7 @@ def build_merge_plan(
     *,
     allow_unknown_version: bool = False,
     allow_cross_worktree: bool = False,
+    allow_recorded_edge_without_common_turn: bool = False,
 ) -> MergePlan:
     if source.id == target.id:
         raise MergeConflictError("Source and target are the same thread")
@@ -79,17 +122,35 @@ def build_merge_plan(
         raise MergeConflictError("Source changed while its rollout was being read; try again")
     warnings = inspect_rollout(target_rollout, allow_unknown_version=allow_unknown_version)
     warnings.extend(inspect_rollout(source_rollout, allow_unknown_version=allow_unknown_version))
+    if source_rollout.ignored_partial_line:
+        raise MergeConflictError("Source rollout ends with an incomplete JSON record")
+    header_issue = source_header_copy_issue(source_rollout.header)
+    if header_issue:
+        raise MergeConflictError(
+            f"Offline merge would discard meaningful source history: {header_issue}"
+        )
     if target_rollout.incomplete_turn_id:
         raise MergeConflictError(
             f"Target thread has an incomplete turn: {target_rollout.incomplete_turn_id}"
         )
-    if source_rollout.incomplete_turn_id and not records_contain_text(
-        source_rollout.tail, "CTXGIT_CONTROL:merge"
-    ):
-        raise MergeConflictError(
-            "Source thread has an incomplete non-control turn: "
-            f"{source_rollout.incomplete_turn_id}"
+    if source_rollout.incomplete_turn_id:
+        if not records_are_merge_control(source_rollout.tail):
+            raise MergeConflictError(
+                "Source thread has an incomplete non-control turn: "
+                f"{source_rollout.incomplete_turn_id}"
+            )
+        prefix_issue = _source_tail_issue(
+            _control_tail_prefix(
+                source_rollout.tail,
+                source_rollout.incomplete_turn_id,
+            )
         )
+        if prefix_issue:
+            raise MergeConflictError(prefix_issue)
+    else:
+        tail_issue = _source_tail_issue(source_rollout.tail)
+        if tail_issue:
+            raise MergeConflictError(tail_issue)
     mismatches = _thread_git_mismatch(source, target)
     if mismatches and not allow_cross_worktree:
         raise MergeConflictError(
@@ -98,31 +159,27 @@ def build_merge_plan(
         )
     warnings.extend(mismatches)
 
-    common = _common_prefix(target_rollout.turns, source_rollout.turns)
-    if common == 0:
+    common_prefix = _common_prefix(target_rollout.turns, source_rollout.turns)
+    source_history = thread_history(source, source_rollout)
+    target_history = thread_history(target, target_rollout)
+    raw_source_exclusive, duplicates = delta_turns(source_history, target_history)
+    shared_turn_ids = {
+        turn_id
+        for turn_id in set(source_history.turns_by_id) & set(target_history.turns_by_id)
+        if source_history.turns_by_id[turn_id].status == "completed"
+        and target_history.turns_by_id[turn_id].status == "completed"
+    }
+    if not shared_turn_ids and not allow_recorded_edge_without_common_turn:
         raise MergeConflictError("No common completed-turn ancestor was found")
 
-    existing_signatures = {
-        (turn.turn_id, turn.fingerprint, turn.started_at) for turn in target_rollout.turns
-    }
-    existing_semantic_times = {
-        (turn.fingerprint, turn.started_at)
-        for turn in target_rollout.turns
-        if turn.started_at
-    }
-    target_exclusive = target_rollout.turns[common:]
+    target_exclusive = target_rollout.turns[common_prefix:]
     source_exclusive: list[TurnBlock] = []
-    duplicates = 0
-    for turn in source_rollout.turns[common:]:
-        if (
-            (turn.turn_id, turn.fingerprint, turn.started_at) in existing_signatures
-            or (
-                bool(turn.started_at)
-                and (turn.fingerprint, turn.started_at) in existing_semantic_times
+    for turn in raw_source_exclusive:
+        issue = source_turn_copy_issue(turn)
+        if issue:
+            raise MergeConflictError(
+                f"Offline merge would discard meaningful source history: {issue}"
             )
-        ):
-            duplicates += 1
-            continue
         source_exclusive.append(sanitize_source_turn(turn))
 
     for turn in target_exclusive:
@@ -131,7 +188,7 @@ def build_merge_plan(
         [*target_exclusive, *source_exclusive],
         key=lambda turn: (turn.started_at, 0 if turn.origin == "target" else 1, turn.turn_id),
     )
-    ordered_turns = [*target_rollout.turns[:common], *ordered_exclusive]
+    ordered_turns = [*target_rollout.turns[:common_prefix], *ordered_exclusive]
 
     target_ids = record_ids(target_rollout.records)
     copied_ids = record_ids([record for turn in source_exclusive for record in turn.records])
@@ -154,7 +211,7 @@ def build_merge_plan(
     return MergePlan(
         source=source,
         target=target,
-        common_turns=common,
+        common_turns=len(shared_turn_ids),
         source_turns_total=len(source_rollout.turns),
         target_turns_total=len(target_rollout.turns),
         source_turns_added=len(source_exclusive),
@@ -164,6 +221,7 @@ def build_merge_plan(
         source_sha256=source_sha256,
         target_sha256=target_sha256,
         warnings=warnings,
+        common_prefix_turns=common_prefix,
     )
 
 
@@ -172,18 +230,24 @@ class Merger:
         self.store = store or ThreadStore()
 
     def resolve_target(self, source: ThreadInfo, explicit_target: str | None) -> ThreadInfo:
-        if explicit_target:
-            return self.store.get_thread(explicit_target)
-        parent_id = self.store.parent_of(source.id)
-        if parent_id:
-            return self.store.get_thread(parent_id)
-        candidates = self.store.candidate_parents(source)
-        if len(candidates) == 1:
-            return candidates[0]
-        details = ", ".join(f"{item.id} ({item.title})" for item in candidates[:5]) or "none"
-        raise MergeConflictError(
-            "No unique parent edge is recorded. Use --into TARGET. Candidates: " + details
-        )
+        resolver = AncestryResolver(self.store)
+        _, parent, _ = resolver.resolve_direct_parent(source.id)
+        if parent is None:
+            route = resolver.plan_direct(source.id)
+            candidates = route["candidates"]
+            details = ", ".join(
+                f"{item['id']} ({item['title']})" for item in candidates[:8]
+            ) or "none"
+            raise MergeConflictError(
+                "The supplied source has no recorded fork parent. Run merge from a child "
+                "task or explicitly choose one of its direct children. Candidates: " + details
+            )
+        if explicit_target and explicit_target != parent.thread.id:
+            raise MergeConflictError(
+                "Merge target must be the source task's direct parent "
+                f"{parent.thread.id}, got {explicit_target}"
+            )
+        return parent.thread
 
     def plan_from_cwd(
         self,
@@ -207,29 +271,37 @@ class Merger:
                     f"Candidates: {details}"
                 )
             source = sources[0]
+            target = self.resolve_target(source, target.id)
         else:
-            if len(threads) != 2:
+            pairs: dict[tuple[str, str], tuple[ThreadInfo, ThreadInfo]] = {}
+            resolver = AncestryResolver(self.store)
+            for candidate in threads:
+                try:
+                    route = resolver.plan_direct(candidate.id)
+                except MergeConflictError:
+                    continue
+                if route["role"] != "child" or route["action"] != "merge_current":
+                    continue
+                parent_id = str(route["parent"]["id"])
+                pairs[(candidate.id, parent_id)] = (
+                    candidate,
+                    self.store.get_thread(parent_id),
+                )
+            if len(pairs) != 1:
                 details = ", ".join(
-                    f"{thread.id} ({thread.title})" for thread in threads[:8]
+                    f"{source_id} -> {target_id}" for source_id, target_id in list(pairs)[:8]
                 ) or "none"
                 raise MergeConflictError(
-                    "Automatic detection requires exactly two unarchived tasks in the "
-                    f"current directory; found {len(threads)}. Candidates: {details}"
+                    "Automatic detection requires exactly one unmerged branch in the current "
+                    f"task family. Candidates: {details}"
                 )
-            target, source = sorted(threads, key=lambda item: (item.created_at, item.id))
-            if target.created_at == source.created_at:
-                raise MergeConflictError(
-                    "The two task creation times are identical; specify SOURCE and --into TARGET"
-                )
-        if source.created_at <= target.created_at:
-            raise MergeConflictError(
-                "The inferred source is not newer than the target; specify both task IDs"
-            )
+            source, target = next(iter(pairs.values()))
         return build_merge_plan(
             source,
             target,
             allow_unknown_version=allow_unknown_version,
             allow_cross_worktree=allow_cross_worktree,
+            allow_recorded_edge_without_common_turn=True,
         )
 
     def plan(
@@ -248,6 +320,7 @@ class Merger:
             target,
             allow_unknown_version=allow_unknown_version,
             allow_cross_worktree=allow_cross_worktree,
+            allow_recorded_edge_without_common_turn=True,
         )
 
     def execute(self, plan: MergePlan, *, archive_source: bool = True) -> str | None:

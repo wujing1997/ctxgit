@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxgit"
-version = "0.1.0"
-description = "Local conversation merge and context migration tools for Codex"
+version = "0.2.0"
+description = "Direct parent-child conversation merge tools for Codex"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
 authors = [{ name = "ctxgit contributors" }]
-keywords = ["codex", "conversation", "merge", "mcp", "context"]
+keywords = ["codex", "conversation", "fork", "merge", "context"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
@@ -23,10 +23,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.10,<2"]
 dev = [
   "build>=1.2",
-  "mcp>=1.10,<2",
   "pyinstaller>=6.14,<7",
 ]
 
@@ -38,4 +36,3 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
-

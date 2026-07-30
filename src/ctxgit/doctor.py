@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from typing import Any
 
+from . import __version__
 from .compatibility import SUPPORTED_CLI_PREFIXES, inspect_rollout
 from .journal import MergeJournal
 from .paths import codex_home, data_home, find_state_db
@@ -12,11 +14,25 @@ from .store import ThreadStore
 
 
 def run_doctor() -> dict[str, Any]:
+    runtime_source = os.environ.get("CTXGIT_RUNTIME_SOURCE")
+    expected_version = os.environ.get("CTXGIT_EXPECTED_VERSION")
+    hash_verified = os.environ.get("CTXGIT_HASH_VERIFIED") == "1"
     report: dict[str, Any] = {
         "ok": True,
+        "ctxgit_version": __version__,
         "codex_home": str(codex_home()),
         "data_home": str(data_home()),
         "supported_cli_prefixes": list(SUPPORTED_CLI_PREFIXES),
+        "runtime": {
+            "source": runtime_source or "direct",
+            "plugin_root": os.environ.get("CTXGIT_PLUGIN_ROOT"),
+            "executable_path": os.environ.get("CTXGIT_RUNTIME_PATH") or sys.executable,
+            "launcher_version": os.environ.get("CTXGIT_LAUNCHER_VERSION"),
+            "expected_version": expected_version,
+            "actual_version": __version__,
+            "expected_sha256": os.environ.get("CTXGIT_EXPECTED_SHA256"),
+            "hash_verified": hash_verified if runtime_source == "managed-cache" else None,
+        },
         "checks": [],
     }
 
@@ -24,6 +40,22 @@ def run_doctor() -> dict[str, Any]:
         report["checks"].append({"name": name, "ok": ok, "detail": detail})
         if not ok:
             report["ok"] = False
+
+    add(
+        "runtime_version",
+        expected_version is None or expected_version == __version__,
+        (
+            __version__
+            if expected_version is None or expected_version == __version__
+            else f"expected {expected_version}, running {__version__}"
+        ),
+    )
+    if runtime_source == "managed-cache":
+        add(
+            "runtime_integrity",
+            hash_verified,
+            "SHA-256 verified by plugin launcher" if hash_verified else "not verified",
+        )
 
     try:
         state_db = find_state_db()

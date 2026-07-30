@@ -1,7 +1,7 @@
 interface:
   display_name: "Merge Current Fork"
-  short_description: "Merge this Codex fork into its main task"
-  default_prompt: "Use $merge-current-fork to merge this fork into its main task."
+  short_description: "Merge a Codex child task into its direct parent"
+  default_prompt: "Use $merge-current-fork to call ctxgit CLI and merge this child task directly into its recorded parent."
 
 policy:
   allow_implicit_invocation: true

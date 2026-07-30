@@ -1,27 +1,33 @@
 {
   "name": "codex-thread-context",
-  "version": "0.1.0+codex.20260727031730",
-  "description": "Merge Codex forks from chat and selectively load older local task context.",
+  "version": "0.2.0+codex.20260730014915",
+  "description": "Merge a Codex child task directly into its recorded parent from chat.",
   "author": {
     "name": "ctxgit contributors"
   },
+  "repository": "https://github.com/wujing1997/ctxgit",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "conversation",
+    "fork",
+    "merge",
+    "context"
+  ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Codex Thread Context",
-    "shortDescription": "Merge forks and load context from older Codex tasks.",
-    "longDescription": "Adds a chat-driven online fork merge Skill plus a read-only MCP server and guided Skill for selectively loading local Codex task history.",
+    "shortDescription": "Directly merge Codex child tasks into their parents.",
+    "longDescription": "Invokes a deterministic local CLI from chat to union parent history with child-only turns, archive the child transactionally, and return to the parent task.",
     "developerName": "ctxgit contributors",
     "category": "Productivity",
     "capabilities": [
-      "Online fork merge",
-      "Context search",
-      "MCP server",
+      "Direct parent merge",
+      "Transactional backup and rollback",
       "Skills"
     ],
     "defaultPrompt": [
-      "Use $merge-current-fork to merge this fork into its main task.",
-      "Use $old-project-context to load relevant history from an older Codex project."
+      "Use $merge-current-fork to merge this child task into its recorded parent."
     ]
-  },
-  "mcpServers": "./.mcp.json"
+  }
 }

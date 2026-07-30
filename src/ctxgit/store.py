@@ -66,6 +66,16 @@ class ThreadStore:
             raise CompatibilityError(f"Multiple parent edges found for {child_thread_id}")
         return str(rows[0][0]) if rows else None
 
+    def spawn_edges(self) -> list[tuple[str, str]]:
+        connection = self._connect(readonly=True)
+        try:
+            rows = connection.execute(
+                "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"
+            ).fetchall()
+        finally:
+            connection.close()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
     def candidate_parents(self, child: ThreadInfo, limit: int = 10) -> list[ThreadInfo]:
         connection = self._connect(readonly=True)
         try:
@@ -137,7 +147,8 @@ class ThreadStore:
             target_update = connection.execute(
                 """
                 UPDATE threads
-                SET updated_at = ?, updated_at_ms = ?, recency_at = ?, recency_at_ms = ?
+                SET updated_at = ?, updated_at_ms = ?, recency_at = ?, recency_at_ms = ?,
+                    archived = 0, archived_at = NULL
                 WHERE id = ?
                 """,
                 (now_s, now_ms, now_s, now_ms, target_id),

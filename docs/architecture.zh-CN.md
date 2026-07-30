@@ -1,100 +1,112 @@
 # ctxgit 架构与行为
 
-## 最终效果
+## 目标
 
-`ctxgit` 把两个不同问题分开处理：
-
-1. 短期 Fork 完成后，`ctxgit merge` 把来源分支直接合并进原主任务，不创建第三个
-   merge 任务。共同祖先只保留一次，两边独有的完整回合按时间排列，来源任务默认
-   归档。需要从旧位置继续时，用户重新 Fork。
-2. 新任务接手旧项目时，`$old-project-context` 通过只读 MCP 搜索历史，生成紧凑
-   上下文简报。完整历史不一次性塞进提示词，而是继续保存在本地，模型需要精确
-   细节时再读取指定回合或工具输出。
+ctxgit 只实现直接父子合并：给定子任务，确定性找到它记录的直接父任务，把两边有效历史并集写回父任务，然后归档子任务。手动 CLI 和聊天 Skill 调用同一条写路径，不存在在线 bundle、ACK、跨任务上下文发送或 MCP 服务。
 
 ## 组件边界
 
 | 组件 | 写 Codex 数据 | 调用模型 | 职责 |
 |---|---:|---:|---|
-| `$merge-current-fork` | 通过原生任务工具 | 是 | 在线追加分支上下文并归档来源 |
-| `ctxgit merge` / `undo` | 是 | 否 | 确定性合并、备份、回滚 |
-| `ctxgit index/search/outline/turns` | 否 | 否 | 本地索引和读取 |
-| `ctxgit mcp` | 否 | 否 | 向当前模型暴露按需读取工具 |
-| `$old-project-context` | 否 | 是 | 编排检索并形成上下文简报 |
-| `/prompts:*` | 间接 | 是 | 可选的人类友好兼容入口 |
+| `ctxgit-launcher.ps1` | 否 | 否 | 开发运行时定位；发布 EXE 下载、锁、哈希验证和缓存修复 |
+| `$merge-current-fork` | 间接调用 CLI | 是 | 定位当前任务、调用 plan/merge、展示结果并导航 |
+| `ctxgit plan` | 否 | 否 | 解析直接父边、列出直接子任务及差集计数 |
+| `ctxgit merge` / `合并` | 是 | 否 | 拼接回合、备份、原子替换、SQLite 事务、归档和回滚 |
+| `ctxgit undo` | 是 | 否 | 在父任务未继续变化时恢复合并前状态 |
+| `index/search/outline/turns` | 只写 ctxgit 索引 | 否 | 可选的本地历史检查命令，不参与合并 |
 
-MCP 不暴露 merge 或 undo。这样一段旧对话中的提示注入文本不能通过只读检索工具
-直接获得修改任务历史的能力。
+模型不参与父任务判断、差集计算或会话文本生成。
 
-在线 Skill 不修改 rollout。它使用 Codex 原生 `read_thread`、
-`send_message_to_thread` 和 `set_thread_archived` 能力，把来源独有内容作为历史
-上下文追加到主任务。离线 CLI 才负责真实的 rollout 重排；Windows 上 Codex
-Desktop 打开时会锁住目标文件，因此两种模式必须明确分开。
+## 直接父边
 
-## 合并算法
+`AncestryResolver.resolve_direct_parent` 的顺序固定：
 
-1. 从 `state_*.sqlite` 读取来源任务、目标任务和 `thread_spawn_edges`。未显式传入
-   `--into` 时，只接受唯一的记录父任务。
-2. 读取两个 rollout JSONL，并校验 `session_meta`、CLI 版本和 SQLite schema。
-3. 以 `task_started` 到同一 `turn_id` 的 `task_complete` 为一个原子回合。用户消息、
-   助手消息、函数调用和工具输出不会被拆散。
-4. 对可见消息及调用数据做规范化 SHA-256。reasoning、加密 reasoning、token
-   计数和瞬态 ID 不参与共同祖先判断，也不会从来源分支复制。
-5. 找到最长共同前缀。没有共同已完成回合时拒绝自动合并。
-6. 把目标和来源的独有回合按 `(started_at, origin, turn_id)` 排序。时间相同时目标
-   回合在前，确保结果稳定。
-7. 对已存在的 `(turn_id, fingerprint, started_at)` 或 `(fingerprint, started_at)`
-   去重。相同内容在不同时间发生仍被视为两个真实回合。
-8. 生成临时 JSONL 并完整重解析。计划生成期间或替换前任一 rollout 的 SHA-256
-   发生变化，都拒绝执行并要求重新计划。
-9. 备份主任务 rollout 和两个任务的 SQLite 行，原子替换文件，再在 SQLite 事务
-   中更新时间并按默认策略归档来源任务。
-10. 任一后置步骤失败时恢复 SQLite 行和原 rollout。journal 记录成功、失败、
-    回滚或需要人工修复的状态。
+1. 读取子 rollout 的 `session_meta.forked_from_id`。这是 Codex 原生 Fork 写入的精确标注。
+2. 原生标注缺失时，从 `thread_spawn_edges` 接受唯一父边。
+3. 原生标注覆盖该子任务的旧 SQLite 父边，避免陈旧边改变来源。
+4. 父子必须位于规范化后相同 cwd；缺失、跨目录、自指、成环或多个旧父边均拒绝。
+5. 相同 `turn_id` 的共享历史只做一致性检查，绝不建立推断父边。
 
-## 未完成回合
+因此嵌套链 `A -> B -> C` 中，C 的目标固定是 B，不会跳到家族最早的 A。父任务执行 `ctxgit plan` 时，只列出 `parent_id` 精确等于自己的直接子任务；零差集子任务会过滤。
 
-- 目标任务存在未完成回合时一律拒绝，避免覆盖正在生成的内容。
-- 来源任务存在普通未完成回合时拒绝。
-- `/prompts:merge` 自身会产生一个尚未完成的控制回合。只有该回合含明确的
-  `CTXGIT_CONTROL:merge` 标记时才忽略它；任意文本写成 `/merge` 不会绕过检查。
+## 有效历史与差集
 
-## 命令设计
+rollout 先转换为完整 `TurnBlock`：
+
+- completed 与 aborted 回合保留状态和原始记录；
+- `thread_rolled_back.num_turns` 移除 UI 已回滚的尝试；
+- 自动注入的环境、插件推荐和中止包装不进入可见内容指纹；
+- 当前最后一条用户请求若精确匹配“合并”控制语义，可作为未完成源回合排除；
+- 其他普通未完成回合、compaction 或可见边界外未知记录 fail closed。
+
+差集键为 `(turn_id, content_fingerprint, status)`：
+
+- 目标已有完全一致元组：重复，不复制；
+- 相同 `turn_id` 但指纹或状态不同：冲突；
+- 不同 `turn_id`：即使文字和时间相同也保留。
+
+复制前，每个子任务独有回合都经过记录白名单和清洗检查。父任务已有回合全部保留；父子独有回合按 `(started_at, origin, turn_id)` 排序，同一时间父任务优先。合并不是字符串拼接，而是完整回合级的确定性并集。
+
+## CLI 协议
+
+只读规划：
 
 ```text
-ctxgit doctor
-ctxgit merge [SOURCE] [--into TARGET] [--dry-run]
-ctxgit undo MERGE_ID
-ctxgit log
-ctxgit index [--force]
-ctxgit search QUERY
-ctxgit outline THREAD_ID
-ctxgit turns THREAD_ID [--start N] [--count N]
-ctxgit mcp
+ctxgit plan CURRENT [--source DIRECT_CHILD] --json
 ```
 
-`SOURCE` 优先取显式参数，其次取 `CODEX_THREAD_ID`。环境变量不存在时，如果
-当前目录恰好对应两个未归档任务，则自动把较新的任务作为来源、较旧的任务作为
-目标，并继续验证共同祖先。目标也可取来源任务的唯一父边；候选超过两个或关系
-存在歧义时必须显式提供 ID。`--allow-cross-worktree` 和
-`--allow-unknown-version` 是面向兼容性开发的逃生阀，不应在重要任务上常规使用。
+子任务返回 `role=child`、`parent`、`source`、差集计数和父边证据。无父任务时返回 `role=parent`，并列出仍有独有回合的直接子任务。
 
-`ctxgit merge --dry-run` 只生成计划，不创建 journal、不写 rollout、不改 SQLite。
-真正执行 merge 本身不调用模型，因此为零模型 token。合并结果在主任务下一次
-正常回复时会作为上下文参与计费。
+写入：
 
-## Undo 语义
+```text
+ctxgit merge CHILD [--into DIRECT_PARENT] [--dry-run] [--json]
+ctxgit 合并 CHILD [--into DIRECT_PARENT] [--dry-run] [--json]
+```
 
-每次成功 merge 返回 `MERGE_ID`。`ctxgit undo MERGE_ID` 会先验证当前主任务文件
-仍等于该 merge 的 post-image。只要主任务在合并后新增了任何内容，自动 undo 就
-拒绝执行，因为恢复备份会丢失这些新内容。用户仍可从 journal 手工恢复或重新
-Fork，但工具不会猜测如何合并后续变化。
+`--into` 只做断言，不能把子任务改投到其他祖先或无关任务。省略 CHILD 时先使用 `CODEX_THREAD_ID`；没有环境 ID 时，仅在当前 cwd 唯一存在可合并子任务时自动选择。
 
-## 兼容性策略
+## 聊天流程
 
-首版写路径只允许 `0.145.*` rollout。Codex 的本地格式不是公开稳定 API，因此
-每次支持新版本都必须同时提交：最小化的合成 fixture、schema/事件检查更新、成功
-路径、拒绝路径和回滚测试。只读索引可以比写路径更宽松，但畸形 JSONL 仍不得
-静默伪造内容。
+1. Skill 用环境 ID、visualization UUID 或原生任务列表定位当前任务。
+2. 通过插件相对路径启动器执行 `--bootstrap-status --json`。
+3. 执行 `ctxgit plan CURRENT --json`。
+4. 当前为 child 且有差集时，执行一次 `ctxgit merge CURRENT --json`。
+5. CLI 成功后，Skill 核对 source/target ID 并导航到父任务。
 
-所有自动化测试必须覆盖临时 `CODEX_HOME` 与 `CTXGIT_DATA_HOME`，严禁以真实用户
-目录作为写入 fixture。
+当前“合并”用户回合尚未完成，但它位于源任务，不会写入父任务；父任务必须空闲。父任务正在处理“合并”请求时不能安全替换自身 rollout，因此 Skill 只展示直接子任务，要求从选中的子任务发起。
+
+Skill 不调用单独归档工具。父任务恢复与子任务归档属于 CLI 的同一 SQLite 事务，避免 Agent 成功写 rollout 后忘记归档，或归档后写入失败。
+
+## 写入与回滚
+
+`Merger.execute` 的顺序：
+
+1. 计划时记录源/目标 rollout SHA-256。
+2. 执行前重新核对 SHA-256，并备份双方 SQLite 行。
+3. 创建父 rollout 的逐字备份与 journal。
+4. 在同目录写完整临时 JSONL，重新解析并要求没有未完成回合。
+5. 再次核对输入哈希，使用 `os.replace` 原子替换父 rollout。
+6. SQLite `BEGIN IMMEDIATE`：更新父任务时间、解除父归档、归档子任务。
+7. 记录 post-merge 哈希并完成 journal。
+
+SQLite 或文件写入失败时恢复父 rollout 和双方行；回滚本身失败则 journal 标记 `rollback_needs_repair`。`undo` 要求父 rollout 仍等于 journal 的 post-merge 哈希，避免覆盖合并后的新工作。
+
+## 自启动运行时
+
+发布插件只调用 `scripts/ctxgit-launcher.ps1`。发布版 `runtime-bootstrap.json` 固定版本、Windows x64、GitHub Release URL、大小和 SHA-256。启动器用跨进程文件锁协调并发冷启动，下载到唯一临时文件，验证后原子移动；每次运行前重验缓存，损坏文件先隔离。
+
+源码插件没有描述文件。启动器从插件根向上找项目名为 `ctxgit` 的 `pyproject.toml`，只使用该仓库 `.venv`。发布模式和开发模式不会互相回退，也不使用全局 PATH。
+
+这里只借鉴了 Context Mode 的插件相对路径、自举、完整性检查、缓存修复和 doctor 思路；ctxgit 不安装全量 Hooks，也不启动 MCP。
+
+## 测试边界
+
+所有写测试必须同时使用临时 `CODEX_HOME`、`CTXGIT_DATA_HOME` 和需要时的 `CTXGIT_RUNTIME_HOME`。覆盖重点包括：
+
+- 原生父边、唯一旧父边、陈旧边覆盖、嵌套直接父任务；
+- 缺失/跨目录/多父/环、共享历史无父边拒绝、turn ID 冲突；
+- completed/aborted、回滚历史、自然语言控制回合、compaction 和普通未完成回合；
+- 写入成功、父恢复、子归档、重复幂等、陈旧计划、SQLite 失败回滚和 undo guard；
+- 启动器冷下载、缓存命中、并发、损坏修复、哈希/大小/版本/架构/网络失败；
+- 冻结 EXE 的 doctor、dry-run、实际合并和重复合并。

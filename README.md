@@ -2,141 +2,185 @@
 
 [简体中文](README.zh-CN.md) | English
 
-`ctxgit` is an experimental local conversation merge and context migration
-tool for Codex Desktop.
+`ctxgit` is a local parent-child conversation merge tool for Codex Desktop and
+CLI. It does one thing: resolve a Fork's direct parent, union the parent's
+existing turns with child-only turns, write the result back to the parent, and
+archive the child.
 
-It has two jobs:
-
-1. Merge a short-lived Codex fork back into its original task without creating
-   another task or invoking a model.
-2. Index older local Codex tasks and expose their history through a read-only
-   MCP server so a new task can load a compact summary and fetch details only
-   when needed.
+It creates no merge task, sends no context message, and has no bundle, ACK, or
+MCP path. Manual commands and chat-triggered merges use the same Python CLI.
 
 > [!WARNING]
-> `ctxgit merge` edits Codex's private local rollout and SQLite formats. The
-> project is alpha software. It refuses unknown schemas by default, creates a
-> backup before every write, and should still be tested with disposable tasks
-> before use on important history.
+> `ctxgit merge` reads and writes Codex private rollout and SQLite formats. This
+> is alpha software. Test disposable Forks first. Unknown schemas, conflicting
+> turns, compaction, ordinary in-progress turns, and a running target all fail
+> closed.
 
-## Features
+## Result
 
-- Chat-driven online merge: say "merge this fork" after installing the plugin.
-- Zero-model-call merge with `ctxgit merge`.
-- Completed-turn atomicity: user, assistant, and tool events stay together.
-- Longest-common-prefix detection and idempotent turn fingerprints.
-- Dry-run previews, version/schema guards, merge journals, and safe undo.
-- Automatic source-task archival after merge, with `--keep-source` override.
-- Incremental SQLite FTS5 index for local conversation search.
-- Read-only MCP tools for search, outlines, turns, and tool outputs.
-- Codex Skill for old-project context migration.
-- Optional `/prompts:merge` and `/prompts:context` compatibility wrappers.
-
-## Merge From Chat
-
-The `merge-current-fork` Skill is the recommended interactive entry point. In
-a same-directory fork, say `merge this fork` or invoke
-`$merge-current-fork`. The agent uses native Codex task tools to identify the
-unique main task, send a compact source-only context brief to it, archive the
-fork after successful delivery, and navigate to the main task.
-
-This is an online logical merge. It works while Codex Desktop is open and does
-not require the user to open a terminal, but it consumes a model turn and
-appends a context-import turn instead of chronologically rewriting rollout
-records. Use the offline CLI only when exact zero-model-call history rewriting
-is required; Codex Desktop must be fully exited for Windows to release the
-target rollout lock.
-
-## Quick start from source
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python -m pip install -e ".[mcp]"
-.\.venv\Scripts\ctxgit doctor
-.\.venv\Scripts\ctxgit merge --dry-run
-```
-
-If `CODEX_THREAD_ID` is unavailable, `ctxgit` detects a simple fork pair from
-the current working directory. Automatic detection is allowed only when that
-directory contains exactly two unarchived Codex tasks: the newer task is the
-source fork and the older task is the target. The common-turn check must still
-pass.
-
-```powershell
-ctxgit merge --dry-run
-ctxgit merge
-```
-
-If the directory contains more than two tasks or detection is otherwise
-ambiguous, specify both task IDs:
-
-```powershell
-ctxgit merge <source-thread-id> --into <main-thread-id>
-```
-
-## Commands
+In a child task created with Codex's native Fork action, say:
 
 ```text
-ctxgit doctor
-ctxgit merge [SOURCE] [--into TARGET] [--dry-run]
+merge
+```
+
+The plugin then:
+
+1. Reads the child's `session_meta.forked_from_id` direct-parent annotation.
+2. Calls `ctxgit plan <child-id> --json` to verify the parent and delta.
+3. Calls `ctxgit merge <child-id> --json` without model-authored summarization.
+4. Backs up the parent rollout and both SQLite rows, then adds complete
+   child-only turns to the parent.
+5. Restores the parent, archives the child in the same transaction, and
+   navigates back to the parent after success.
+
+Nested Forks merge one edge at a time. For `A -> B -> C`, merging C produces
+`C -> B`; merge again from B when `B -> A` is wanted. Repeating a completed
+merge returns `changed=false` and does not duplicate turns.
+
+A parent task has no parent of its own. If `merge` is entered during an active
+parent turn, the plugin lists direct children with unmerged context. Open the
+chosen child and say `merge` there. Replacing the rollout currently being
+written by Codex is intentionally unsupported.
+
+## Parent resolution
+
+Titles, activity, update time, and sidebar order never determine parenthood:
+
+1. Prefer native `session_meta.forked_from_id` from the Codex Fork action.
+2. For older tasks without it, accept only one `thread_spawn_edges` parent.
+3. Parent and child must have the same normalized working directory.
+4. Missing, cross-directory, self-referential, cyclic, or multiple legacy
+   parent edges are rejected.
+5. Shared turns are used for deduplication and conflict detection, never to
+   guess parenthood, so sibling branches cannot be mistaken for parent/child.
+
+## Merge rules
+
+- Preserve every effective completed or aborted parent turn.
+- Identify child-only turns by stable turn ID, verbatim content hash, and
+  status.
+- Order parent and child-exclusive turns by `(started_at, origin, turn_id)`,
+  with the parent first on timestamp ties.
+- Deduplicate an identical turn ID/content/status tuple; reject the same ID
+  with different content or status.
+- Apply `thread_rolled_back.num_turns` when deriving effective history.
+- Allow the active source turn only when its latest request is a direct merge
+  command, and never copy that control turn. Reject any other unfinished turn.
+- Do not copy hidden reasoning, system/developer injections, or runtime state
+  from the child.
+
+Before writing, ctxgit rechecks source and target SHA-256, creates a byte-for-byte
+backup and journal, validates a complete temporary JSONL, atomically replaces
+the parent rollout, and updates archive state in a SQLite transaction. Failures
+roll back. `ctxgit undo` works only while the parent remains unchanged after the
+merge.
+
+## Install a release
+
+Version 0.2.0 initially supports Windows x64. Download and extract
+`codex-thread-context-0.2.0.zip` from
+[GitHub Releases](https://github.com/wujing1997/ctxgit/releases), then install
+the extracted local marketplace:
+
+```powershell
+codex plugin marketplace add <extracted-release-directory>
+codex plugin add codex-thread-context@personal
+```
+
+Start a new task after installation. No Python installation, `PATH` change, or
+terminal merge command is required. The first time chat triggers a merge, the
+plugin-relative `ctxgit-launcher.ps1` downloads the version-matched executable
+from a pinned GitHub Release URL, verifies size and SHA-256, and caches it at:
+
+```text
+%LOCALAPPDATA%\ctxgit\runtimes\0.2.0\windows-x64\ctxgit.exe
+```
+
+The first merge needs access to `github.com/wujing1997/ctxgit` and can wait up
+to 120 seconds. The verified cache works offline afterward and is checked on
+every execution. A damaged file is quarantined as `ctxgit.exe.corrupt.*` before
+redownload. Release mode never falls back to `PATH`, a repository `.venv`, or
+another version.
+
+Inspect bootstrap and doctor status from the extracted directory:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\plugins\codex-thread-context\scripts\ctxgit-launcher.ps1 --bootstrap-status --json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\plugins\codex-thread-context\scripts\ctxgit-launcher.ps1 doctor --json
+```
+
+`ExecutionPolicy Bypass` affects only that PowerShell process. It does not
+modify persistent user or machine policy. Tests can override the cache root
+with `CTXGIT_RUNTIME_HOME`.
+
+## Manual CLI
+
+After fully exiting Codex, preview and merge from an external terminal:
+
+```powershell
+ctxgit plan <child-task-id> --json
+ctxgit merge <child-task-id> --dry-run --json
+ctxgit merge <child-task-id> --json
+```
+
+The Chinese alias is also registered:
+
+```powershell
+ctxgit 合并 <child-task-id> --json
+```
+
+`--into <parent-task-id>` is an optional assertion; a target other than the
+recorded direct parent is rejected. When the child ID is omitted, ctxgit first
+uses `CODEX_THREAD_ID`, then auto-selects only if the working directory contains
+exactly one mergeable child.
+
+Other commands:
+
+```text
+ctxgit doctor [--json]
 ctxgit undo MERGE_ID
-ctxgit log
-ctxgit index
+ctxgit log [--json]
+ctxgit index [--force]
 ctxgit search QUERY
 ctxgit outline THREAD_ID
 ctxgit turns THREAD_ID [--start N] [--count N]
-ctxgit mcp
 ```
 
-Run `ctxgit <command> --help` for all safety flags and JSON output options.
-
-## Token behavior
-
-`ctxgit merge` does not call a model. The operation itself therefore uses no
-model tokens. On the next normal Codex response, the merged history becomes
-part of the task context and is billed like any other conversation history.
-
-The optional `/prompts:merge` wrapper is different: Codex expands the Markdown
-file into a user message and sends it to a model, so that convenience path does
-consume a small model turn.
-
-## Plugin development
-
-The repository contains a marketplace-backed plugin at
-`plugins/codex-thread-context`. Its MCP configuration expects `ctxgit` to be on
-`PATH`. The Skill uses only the read-only context tools; destructive merge is a
-separate, explicit CLI action.
-
-The design trade-offs and rejected alternatives are documented in
-[docs/options-comparison.md](docs/options-comparison.md) (Chinese).
-The merge invariants and component boundaries are in
-[docs/architecture.zh-CN.md](docs/architecture.zh-CN.md).
-
-## Optional custom prompts
-
-Install the compatibility wrappers with:
+## Develop and release
 
 ```powershell
-.\scripts\install-prompts.ps1
-```
-
-This adds `/prompts:merge` and `/prompts:context`. They are Markdown prompts,
-not native Codex slash commands, so each invocation uses a model turn.
-
-## Build a Windows executable
-
-```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[dev]"
+.\.venv\Scripts\python -m unittest discover -s tests -v
 .\scripts\build.ps1
+.\scripts\package-release.ps1 -SkipBuild
 ```
 
-The script creates `dist\ctxgit.exe`, runs the unit tests first, and bundles the
-optional MCP dependency.
+The source plugin intentionally omits `runtime-bootstrap.json`. Its launcher
+walks upward to this repository's `pyproject.toml` and uses only the repository
+`.venv`. Release assets are:
 
-## Security and compatibility
+- `ctxgit-0.2.0-windows-x64.exe`
+- `codex-thread-context-0.2.0.zip`
+- `SHA256SUMS.txt`
 
-Read [SECURITY.md](SECURITY.md) before enabling writes. Unknown Codex schema or
-event shapes put merge and undo into read-only refusal mode. Search, outline,
-and doctor remain available.
+The executable is neither committed to Git nor embedded in the plugin ZIP.
+Packaging generates a descriptor with the real asset URL, size, and hash.
+`scripts\smoke-release.py` uses temporary Codex data to verify version, doctor,
+dry-run, an actual parent-child merge, archive restoration, and repeat
+idempotence.
+
+## Security and design
+
+Rollouts, indexes, journals, and backups may contain complete messages, tool
+output, local paths, or credentials. Protect `%LOCALAPPDATA%\ctxgit` like
+`%USERPROFILE%\.codex`; never commit it or attach real rollouts to public issues.
+
+- [Security policy](SECURITY.md)
+- [Architecture and behavior (Chinese)](docs/architecture.zh-CN.md)
+- [Design options comparison (Chinese)](docs/options-comparison.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## License
 

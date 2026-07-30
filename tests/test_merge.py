@@ -16,6 +16,7 @@ from ctxgit.store import ThreadStore
 from support import (
     add_edge,
     add_thread,
+    aborted_turn,
     append_records,
     completed_turn,
     create_state_db,
@@ -144,6 +145,16 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(plan.source_turns_added, 1)
         self.assertTrue(any("control turn" in warning for warning in plan.warnings))
 
+    def test_incomplete_natural_merge_command_is_ignored(self) -> None:
+        common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
+        source = completed_turn("source", "2026-01-01T00:00:02Z", "fork", "done")
+        control = incomplete_turn("control", "2026-01-01T00:00:03Z", "合并")
+        store = self.seed(target_turns=[common], source_turns=[common, source, control])
+
+        plan = Merger(store).plan("fork", "main")
+        self.assertEqual(plan.source_turns_added, 1)
+        self.assertTrue(any("control turn" in warning for warning in plan.warnings))
+
     def test_unknown_rollout_version_is_rejected(self) -> None:
         common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
         store = self.seed(
@@ -164,7 +175,7 @@ class MergeTests(unittest.TestCase):
         plan = Merger(store).plan("fork", "main")
         self.assertEqual(plan.source_turns_added, 1)
 
-    def test_auto_detects_two_tasks_without_parent_edge(self) -> None:
+    def test_auto_detection_refuses_to_guess_a_parent_from_shared_history(self) -> None:
         common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
         source = completed_turn("source", "2026-01-01T00:00:02Z", "fork", "done")
         store = self.seed(
@@ -176,10 +187,70 @@ class MergeTests(unittest.TestCase):
         self.connection.execute("UPDATE threads SET cwd = ?", (extended_cwd,))
         self.connection.commit()
 
-        plan = Merger(store).plan_from_cwd("C:\\work\\demo")
-        self.assertEqual(plan.source.id, "fork")
-        self.assertEqual(plan.target.id, "main")
-        self.assertEqual(plan.common_turns, 1)
+        with self.assertRaisesRegex(MergeConflictError, "Candidates: none"):
+            Merger(store).plan_from_cwd("C:\\work\\demo")
+
+    def test_native_nested_fork_merges_into_its_immediate_parent(self) -> None:
+        common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
+        middle = completed_turn("middle", "2026-01-01T00:00:02Z", "middle", "done")
+        nested = completed_turn("nested", "2026-01-01T00:00:03Z", "nested", "done")
+        root_path = self.rollouts / "root.jsonl"
+        middle_path = self.rollouts / "middle.jsonl"
+        nested_path = self.rollouts / "nested.jsonl"
+        write_rollout(root_path, [common])
+        write_rollout(middle_path, [common, middle], forked_from_id="root")
+        write_rollout(nested_path, [common, middle, nested], forked_from_id="middle")
+        add_thread(
+            self.connection, "root", root_path, created_at=1, updated_at=10, title="Root"
+        )
+        add_thread(
+            self.connection,
+            "middle",
+            middle_path,
+            created_at=2,
+            updated_at=20,
+            title="Middle",
+        )
+        add_thread(
+            self.connection,
+            "nested",
+            nested_path,
+            created_at=3,
+            updated_at=30,
+            title="Nested",
+        )
+        self.connection.commit()
+
+        plan = Merger(ThreadStore(self.state_db)).plan("nested", None)
+        self.assertEqual(plan.target.id, "middle")
+        self.assertEqual(plan.source_turns_added, 1)
+
+    def test_recorded_edge_allows_a_fork_before_the_first_completed_turn(self) -> None:
+        main_turn = completed_turn("main-only", "2026-01-01T00:00:02Z", "main", "0")
+        fork_turn = completed_turn("fork-only", "2026-01-01T00:00:03Z", "fork", "1")
+        store = self.seed(target_turns=[main_turn], source_turns=[fork_turn])
+
+        plan = Merger(store).plan("fork", "main")
+        self.assertEqual(plan.common_turns, 0)
+        self.assertEqual(plan.source_turns_added, 1)
+
+    def test_non_prefix_shared_history_is_deduplicated_by_turn_id(self) -> None:
+        common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "0")
+        shared = completed_turn("shared", "2026-01-01T00:00:03Z", "shared", "1")
+        main_only = completed_turn("main-only", "2026-01-01T00:00:04Z", "main", "2")
+        fork_only = completed_turn("fork-only", "2026-01-01T00:00:02Z", "fork", "2")
+        store = self.seed(
+            target_turns=[common, shared, main_only],
+            source_turns=[common, fork_only, shared],
+        )
+
+        plan = Merger(store).plan("fork", "main")
+        self.assertEqual(plan.common_prefix_turns, 1)
+        self.assertEqual(plan.common_turns, 2)
+        self.assertEqual(
+            [turn.turn_id for turn in plan.ordered_turns],
+            ["common", "fork-only", "shared", "main-only"],
+        )
 
     def test_auto_detection_refuses_more_than_two_tasks(self) -> None:
         common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
@@ -201,8 +272,46 @@ class MergeTests(unittest.TestCase):
         )
         self.connection.commit()
 
-        with self.assertRaisesRegex(MergeConflictError, "exactly two"):
+        with self.assertRaisesRegex(MergeConflictError, "exactly one unmerged branch"):
             Merger(store).plan_from_cwd("C:\\work\\demo")
+
+    def test_aborted_source_turn_is_preserved(self) -> None:
+        common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
+        aborted = aborted_turn(
+            "aborted",
+            "2026-01-01T00:00:02Z",
+            "keep this question",
+            "partial answer",
+        )
+        store = self.seed(target_turns=[common], source_turns=[common, aborted])
+        merger = Merger(store)
+        plan = merger.plan("fork", "main")
+        self.assertEqual(plan.source_turns_added, 1)
+        self.assertEqual(plan.ordered_turns[-1].status, "aborted")
+        merger.execute(plan)
+        parsed = parse_rollout(self.target_path)
+        self.assertEqual(parsed.turns[-1].status, "aborted")
+        self.assertEqual(parsed.turns[-1].turn_id, "aborted")
+
+    def test_source_compaction_after_fork_is_rejected(self) -> None:
+        common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")
+        source = completed_turn("source", "2026-01-01T00:00:03Z", "fork", "done")
+        store = self.seed(target_turns=[common], source_turns=[common, source])
+        records = self.source_path.read_text(encoding="utf-8").splitlines()
+        import json
+
+        compacted = json.dumps(
+            {
+                "timestamp": "2026-01-01T00:00:02Z",
+                "type": "compacted",
+                "payload": {"message": "branch summary", "replacement_history": []},
+            },
+            separators=(",", ":"),
+        )
+        records.insert(5, compacted)
+        self.source_path.write_text("\n".join(records) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(MergeConflictError, "branch compaction"):
+            Merger(store).plan("fork", "main")
 
     def test_sqlite_failure_restores_target_file(self) -> None:
         common = completed_turn("common", "2026-01-01T00:00:01Z", "start", "base")

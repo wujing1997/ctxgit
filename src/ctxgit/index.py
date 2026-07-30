@@ -180,6 +180,7 @@ class ContextIndex:
             "cwd": thread.cwd,
             "updated_at": thread.updated_at,
             "archived": thread.archived,
+            "fork_parent_id": parsed.forked_from_id,
             "turn_count": len(turns),
             "turns": turns,
         }

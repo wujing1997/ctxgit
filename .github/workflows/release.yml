@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate tag version
+        shell: powershell
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $source = python -c "import pathlib,re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('src/ctxgit/__init__.py').read_text()).group(1))"
+          if ($version -ne $source) { throw "Tag $version does not match source $source" }
+      - name: Build release assets
+        shell: powershell
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          powershell -NoProfile -File scripts/package-release.ps1 -Python python -Version $version
+      - name: Smoke test release runtime
+        shell: powershell
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          python scripts/smoke-release.py "dist/ctxgit-$version-windows-x64.exe" --version $version
+      - name: Publish GitHub release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          gh release create $env:GITHUB_REF_NAME `
+            "dist/ctxgit-$version-windows-x64.exe" `
+            "dist/codex-thread-context-$version.zip" `
+            "dist/SHA256SUMS.txt" `
+            --verify-tag --generate-notes --title "ctxgit $version"

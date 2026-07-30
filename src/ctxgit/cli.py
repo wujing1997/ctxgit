@@ -6,6 +6,8 @@ import os
 import sys
 from typing import Any, Sequence
 
+from . import __version__
+from .ancestry import AncestryResolver
 from .doctor import run_doctor
 from .errors import CtxgitError
 from .index import ContextIndex, hits_as_dicts
@@ -23,21 +25,30 @@ def _print(value: Any, *, json_output: bool = False) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ctxgit", description="Merge Codex task forks and retrieve old task context."
+        prog="ctxgit", description="Merge a Codex child task into its recorded direct parent."
     )
-    parser.add_argument("--version", action="version", version="ctxgit 0.1.0")
+    parser.add_argument("--version", action="version", version=f"ctxgit {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     doctor = subparsers.add_parser("doctor", help="check Codex storage compatibility")
     doctor.add_argument("--json", action="store_true")
 
-    merge = subparsers.add_parser("merge", help="merge a fork into its main task")
+    plan = subparsers.add_parser(
+        "plan", help="show the direct parent or direct child merge candidates"
+    )
+    plan.add_argument("current", nargs="?", help="current Codex task id")
+    plan.add_argument("--source", help="selected direct child task id")
+    plan.add_argument("--json", action="store_true")
+
+    merge = subparsers.add_parser(
+        "merge", aliases=["合并"], help="merge a child task into its direct parent"
+    )
     merge.add_argument(
         "source",
         nargs="?",
         help="source task id (otherwise detect from CODEX_THREAD_ID or current directory)",
     )
-    merge.add_argument("--into", dest="target", help="target main task id")
+    merge.add_argument("--into", dest="target", help="asserted direct parent task id")
     merge.add_argument("--dry-run", action="store_true", help="plan without writing")
     merge.add_argument("--keep-source", action="store_true", help="do not archive source task")
     merge.add_argument("--allow-cross-worktree", action="store_true")
@@ -72,7 +83,6 @@ def build_parser() -> argparse.ArgumentParser:
     turns.add_argument("--include-tools", action="store_true")
     turns.add_argument("--json", action="store_true")
 
-    subparsers.add_parser("mcp", help="run the read-only MCP server over stdio")
     return parser
 
 
@@ -81,7 +91,19 @@ def _run(args: argparse.Namespace) -> int:
         report = run_doctor()
         _print(report, json_output=args.json)
         return 0 if report["ok"] else 1
-    if args.command == "merge":
+    if args.command == "plan":
+        current = args.current or current_thread_id()
+        if not current:
+            raise ValueError("CURRENT is required when CODEX_THREAD_ID is unavailable")
+        _print(
+            AncestryResolver().plan_direct(
+                current,
+                selected_source_id=args.source,
+            ),
+            json_output=args.json,
+        )
+        return 0
+    if args.command in {"merge", "合并"}:
         source_id = args.source or current_thread_id()
         merger = Merger()
         auto_detected = source_id is None
@@ -137,11 +159,6 @@ def _run(args: argparse.Namespace) -> int:
             ),
             json_output=args.json,
         )
-        return 0
-    if args.command == "mcp":
-        from .mcp_server import run
-
-        run()
         return 0
     raise AssertionError(f"Unhandled command: {args.command}")
 

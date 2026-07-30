@@ -29,6 +29,7 @@ class TurnBlock:
     records: list[JsonRecord]
     preamble: list[JsonRecord] = field(default_factory=list)
     origin: Literal["target", "source"] = "target"
+    status: Literal["completed", "aborted"] = "completed"
     fingerprint: str = ""
 
 
@@ -42,6 +43,7 @@ class ParsedRollout:
     incomplete_turn_id: str | None
     ignored_partial_line: bool
     cli_version: str
+    forked_from_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -58,12 +60,14 @@ class MergePlan:
     source_sha256: str
     target_sha256: str
     warnings: list[str] = field(default_factory=list)
+    common_prefix_turns: int = 0
 
     def summary(self) -> dict[str, Any]:
         return {
             "source_thread_id": self.source.id,
             "target_thread_id": self.target.id,
             "common_turns": self.common_turns,
+            "common_prefix_turns": self.common_prefix_turns,
             "source_turns_total": self.source_turns_total,
             "target_turns_total": self.target_turns_total,
             "source_turns_added": self.source_turns_added,

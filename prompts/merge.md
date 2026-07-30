@@ -1,6 +1,6 @@
 # CTXGIT_CONTROL:merge
 
-Use `$merge-current-fork` to perform an online logical merge of this same-directory
-fork into its main Codex task. Use native task tools, send the source-only context
-to the target, archive the source only after the target accepts it, and navigate
-to the target. Do not run the offline rollout-rewriting CLI while Codex is open.
+Use `$merge-current-fork` to call the deterministic ctxgit CLI, resolve this
+child task's recorded direct parent, merge complete child-only turns into that
+parent, archive this child transactionally, and navigate to the parent. Do not
+summarize or send conversation content to another task.

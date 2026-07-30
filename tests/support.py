@@ -6,11 +6,14 @@ from pathlib import Path
 from typing import Iterable
 
 
-def session_meta(version: str = "0.145.1") -> dict:
+def session_meta(version: str = "0.145.1", forked_from_id: str | None = None) -> dict:
+    payload = {"id": "session", "cli_version": version}
+    if forked_from_id is not None:
+        payload["forked_from_id"] = forked_from_id
     return {
         "timestamp": "2026-01-01T00:00:00Z",
         "type": "session_meta",
-        "payload": {"id": "session", "cli_version": version},
+        "payload": payload,
     }
 
 
@@ -66,8 +69,102 @@ def incomplete_turn(turn_id: str, started_at: str, user: str) -> list[dict]:
     ]
 
 
-def write_rollout(path: Path, turns: Iterable[list[dict]], version: str = "0.145.1") -> None:
-    records = [session_meta(version)]
+def aborted_turn(turn_id: str, started_at: str, user: str, assistant: str = "") -> list[dict]:
+    records = incomplete_turn(turn_id, started_at, user)
+    if assistant:
+        records.append(
+            {
+                "timestamp": started_at,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": assistant}],
+                },
+            }
+        )
+    records.append(
+        {
+            "timestamp": started_at,
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted", "turn_id": turn_id},
+        }
+    )
+    return records
+
+
+def rollback(timestamp: str = "2026-01-01T00:00:00Z", num_turns: int = 1) -> dict:
+    return {
+        "timestamp": timestamp,
+        "type": "event_msg",
+        "payload": {"type": "thread_rolled_back", "num_turns": num_turns},
+    }
+
+
+def injected_user_message(text: str, timestamp: str = "2026-01-01T00:00:00Z") -> dict:
+    return {
+        "timestamp": timestamp,
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        },
+    }
+
+
+def completed_tool_turn(
+    turn_id: str,
+    started_at: str,
+    user: str,
+    assistant: str,
+    *,
+    call_id: str = "call-1",
+    output: str = "tool result",
+) -> list[dict]:
+    records = completed_turn(turn_id, started_at, user, assistant)
+    records[2:2] = [
+        {
+            "timestamp": started_at,
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "demo_tool",
+                "arguments": '{"value":1}',
+                "call_id": call_id,
+            },
+        },
+        {
+            "timestamp": started_at,
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            },
+        },
+        {
+            "timestamp": started_at,
+            "type": "event_msg",
+            "payload": {
+                "type": "mcp_tool_call_end",
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "status": "completed",
+            },
+        },
+    ]
+    return records
+
+
+def write_rollout(
+    path: Path,
+    turns: Iterable[list[dict]],
+    version: str = "0.145.1",
+    *,
+    forked_from_id: str | None = None,
+) -> None:
+    records = [session_meta(version, forked_from_id=forked_from_id)]
     for turn in turns:
         records.extend(turn)
     with path.open("w", encoding="utf-8", newline="\n") as handle:
