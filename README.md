@@ -157,9 +157,12 @@ python -m venv .venv
 .\scripts\package-release.ps1 -SkipBuild
 ```
 
-The source plugin intentionally omits `runtime-bootstrap.json`. Its launcher
-walks upward to this repository's `pyproject.toml` and uses only the repository
-`.venv`. Release assets are:
+The source plugin intentionally omits `runtime-bootstrap.json`. When run
+directly, its launcher walks upward to this repository's `pyproject.toml`.
+When Codex has copied it into the plugin cache, the launcher resolves the
+registered local marketplace from `config.toml` and locates the same repository
+there. Both paths use only the repository `.venv` and require no `PATH` setup.
+Release assets are:
 
 - `ctxgit-0.2.0-windows-x64.exe`
 - `codex-thread-context-0.2.0.zip`

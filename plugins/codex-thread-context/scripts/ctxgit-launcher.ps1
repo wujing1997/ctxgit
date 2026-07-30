@@ -8,7 +8,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$LauncherVersion = "1"
+$LauncherVersion = "2"
 $PluginRoot = Split-Path -Parent $PSScriptRoot
 $DescriptorPath = Join-Path $PluginRoot "runtime-bootstrap.json"
 $StatusMode = $CtxgitArgs.Count -gt 0 -and $CtxgitArgs[0] -eq "--bootstrap-status"
@@ -69,44 +69,159 @@ function Get-WindowsArchitecture {
     return $value.ToLowerInvariant()
 }
 
-function Find-DevelopmentRuntime {
-    $current = [System.IO.DirectoryInfo]::new($PluginRoot)
+function Find-CtxgitRepositoryRoot {
+    param([Parameter(Mandatory = $true)][string]$StartPath)
+
+    $current = [System.IO.DirectoryInfo]::new($StartPath)
     while ($null -ne $current) {
         $pyproject = Join-Path $current.FullName "pyproject.toml"
         if (Test-Path -LiteralPath $pyproject -PathType Leaf) {
             $text = Get-Content -LiteralPath $pyproject -Raw
             if ($text -match '(?m)^name\s*=\s*["'']ctxgit["'']\s*$') {
-                $exe = Join-Path $current.FullName ".venv\Scripts\ctxgit.exe"
-                if (Test-Path -LiteralPath $exe -PathType Leaf) {
-                    return [ordered]@{
-                        path = $exe
-                        prefix_args = @()
-                        source = "repo-venv-exe"
-                        runtime_version = "0.2.0"
-                        expected_sha256 = $null
-                        hash_verified = $null
-                    }
-                }
-                $python = Join-Path $current.FullName ".venv\Scripts\python.exe"
-                if (Test-Path -LiteralPath $python -PathType Leaf) {
-                    return [ordered]@{
-                        path = $python
-                        prefix_args = @("-m", "ctxgit")
-                        source = "repo-venv-python"
-                        runtime_version = "0.2.0"
-                        expected_sha256 = $null
-                        hash_verified = $null
-                    }
-                }
-                Write-BootstrapError -Code "DEV_RUNTIME_MISSING" -Message (
-                    "Development plugin found at '{0}', but its .venv ctxgit runtime is missing." -f $current.FullName
-                )
+                return $current.FullName
             }
         }
         $current = $current.Parent
     }
+    return $null
+}
+
+function Resolve-RepositoryRuntime {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$SourcePrefix
+    )
+
+    $exe = Join-Path $RepositoryRoot ".venv\Scripts\ctxgit.exe"
+    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+        return [ordered]@{
+            path = $exe
+            prefix_args = @()
+            source = "${SourcePrefix}-exe"
+            runtime_version = "0.2.0"
+            expected_sha256 = $null
+            hash_verified = $null
+        }
+    }
+    $python = Join-Path $RepositoryRoot ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $python -PathType Leaf) {
+        return [ordered]@{
+            path = $python
+            prefix_args = @("-m", "ctxgit")
+            source = "${SourcePrefix}-python"
+            runtime_version = "0.2.0"
+            expected_sha256 = $null
+            hash_verified = $null
+        }
+    }
+    Write-BootstrapError -Code "DEV_RUNTIME_MISSING" -Message (
+        "Development plugin found at '{0}', but its .venv ctxgit runtime is missing." -f $RepositoryRoot
+    )
+}
+
+function Find-MarketplaceDevelopmentPlugin {
+    $versionDirectory = [System.IO.DirectoryInfo]::new($PluginRoot)
+    $pluginDirectory = $versionDirectory.Parent
+    if ($null -eq $pluginDirectory) {
+        return $null
+    }
+    $marketplaceDirectory = $pluginDirectory.Parent
+    if ($null -eq $marketplaceDirectory -or $marketplaceDirectory.Parent.Name -ne "cache") {
+        return $null
+    }
+    $pluginsDirectory = $marketplaceDirectory.Parent.Parent
+    if ($null -eq $pluginsDirectory -or $pluginsDirectory.Name -ne "plugins") {
+        return $null
+    }
+
+    $configPath = Join-Path $pluginsDirectory.Parent.FullName "config.toml"
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+        return $null
+    }
+    $sectionPattern = '^\s*\[marketplaces\.' + [regex]::Escape($marketplaceDirectory.Name) + '\]\s*$'
+    $inMarketplace = $false
+    $sourceType = $null
+    $sourceRoot = $null
+    foreach ($line in Get-Content -LiteralPath $configPath) {
+        if ($line -match '^\s*\[.+\]\s*$') {
+            if ($inMarketplace) {
+                break
+            }
+            $inMarketplace = $line -match $sectionPattern
+            continue
+        }
+        if (-not $inMarketplace) {
+            continue
+        }
+        if ($line -match "^\s*source_type\s*=\s*'([^']+)'\s*(?:#.*)?$") {
+            $sourceType = $Matches[1]
+            continue
+        }
+        if ($line -match '^\s*source_type\s*=\s*"([^"]+)"\s*(?:#.*)?$') {
+            $sourceType = $Matches[1]
+            continue
+        }
+        if ($line -match "^\s*source\s*=\s*'([^']+)'\s*(?:#.*)?$") {
+            $sourceRoot = $Matches[1]
+            continue
+        }
+        if ($line -match '^\s*source\s*=\s*"([^"]+)"\s*(?:#.*)?$') {
+            $sourceRoot = $Matches[1]
+            continue
+        }
+    }
+    if ($sourceType -ne "local" -or [string]::IsNullOrWhiteSpace($sourceRoot)) {
+        return $null
+    }
+    if ($sourceRoot.StartsWith('\\?\')) {
+        $sourceRoot = $sourceRoot.Substring(4)
+    }
+
+    $sourcePlugin = Join-Path $sourceRoot ("plugins\{0}" -f $pluginDirectory.Name)
+    $sourceManifestPath = Join-Path $sourcePlugin ".codex-plugin\plugin.json"
+    $cachedManifestPath = Join-Path $PluginRoot ".codex-plugin\plugin.json"
+    if (-not (Test-Path -LiteralPath $sourceManifestPath -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $sourceManifest = Get-Content -LiteralPath $sourceManifestPath -Raw | ConvertFrom-Json
+        $cachedManifest = Get-Content -LiteralPath $cachedManifestPath -Raw | ConvertFrom-Json
+    }
+    catch {
+        Write-BootstrapError -Code "DEV_SOURCE_MANIFEST_INVALID" -Message $_.Exception.Message
+    }
+    if (
+        [string]$sourceManifest.name -ne [string]$cachedManifest.name -or
+        [string]$sourceManifest.version -ne [string]$cachedManifest.version
+    ) {
+        Write-BootstrapError -Code "DEV_SOURCE_VERSION_MISMATCH" -Message (
+            "Cached plugin {0}@{1} does not match marketplace source {2}@{3}." -f
+            $cachedManifest.name, $cachedManifest.version,
+            $sourceManifest.name, $sourceManifest.version
+        )
+    }
+    return $sourcePlugin
+}
+
+function Find-DevelopmentRuntime {
+    $repositoryRoot = Find-CtxgitRepositoryRoot -StartPath $PluginRoot
+    if ($null -ne $repositoryRoot) {
+        return Resolve-RepositoryRuntime -RepositoryRoot $repositoryRoot -SourcePrefix "repo-venv"
+    }
+
+    $sourcePlugin = Find-MarketplaceDevelopmentPlugin
+    if ($null -ne $sourcePlugin) {
+        $repositoryRoot = Find-CtxgitRepositoryRoot -StartPath $sourcePlugin
+        if ($null -eq $repositoryRoot) {
+            Write-BootstrapError -Code "DEV_SOURCE_REPOSITORY_MISSING" -Message (
+                "Local marketplace plugin '{0}' is not inside a ctxgit repository." -f $sourcePlugin
+            )
+        }
+        return Resolve-RepositoryRuntime -RepositoryRoot $repositoryRoot -SourcePrefix "marketplace-repo-venv"
+    }
+
     Write-BootstrapError -Code "RUNTIME_DESCRIPTOR_MISSING" -Message (
-        "Installed plugin has no runtime-bootstrap.json and is not inside a ctxgit development repository."
+        "Installed plugin has no runtime-bootstrap.json and no matching local marketplace repository."
     )
 }
 

@@ -173,7 +173,7 @@ class LauncherTests(unittest.TestCase):
         self.cached_runtime.parent.mkdir(parents=True)
         self.cached_runtime.write_bytes(b"corrupt")
         result = self.status()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         self.assertEqual(self.cached_runtime.read_bytes(), self.payload)
         self.assertEqual(len(list(self.cached_runtime.parent.glob("ctxgit.exe.corrupt.*"))), 1)
 
@@ -245,6 +245,71 @@ class LauncherTests(unittest.TestCase):
         results = [process.communicate(timeout=130) for process in processes]
         self.assertEqual([process.returncode for process in processes], [0, 0], results)
         self.assertEqual(self.request_count, 1)
+
+    def test_cached_development_plugin_resolves_local_marketplace_repository(self) -> None:
+        codex_home = self.root / "codex-home"
+        marketplace = self.root / "marketplace"
+        source_plugin = marketplace / "plugins" / "codex-thread-context"
+        cached_plugin = (
+            codex_home
+            / "plugins"
+            / "cache"
+            / "personal"
+            / "codex-thread-context"
+            / VERSION
+        )
+        (source_plugin / ".codex-plugin").mkdir(parents=True)
+        (cached_plugin / ".codex-plugin").mkdir(parents=True)
+        (cached_plugin / "scripts").mkdir()
+        manifest = json.dumps({"name": "codex-thread-context", "version": VERSION})
+        (source_plugin / ".codex-plugin" / "plugin.json").write_text(
+            manifest, encoding="utf-8"
+        )
+        (cached_plugin / ".codex-plugin" / "plugin.json").write_text(
+            manifest, encoding="utf-8"
+        )
+        shutil.copy2(LAUNCHER, cached_plugin / "scripts" / LAUNCHER.name)
+        (marketplace / "pyproject.toml").write_text(
+            '[project]\nname = "ctxgit"\nversion = "0.2.0"\n', encoding="utf-8"
+        )
+        runtime = marketplace / ".venv" / "Scripts" / "ctxgit.exe"
+        runtime.parent.mkdir(parents=True)
+        shutil.copy2(Path(os.environ["ComSpec"]), runtime)
+        codex_home.mkdir(exist_ok=True)
+        marketplace_source = f"\\\\?\\{marketplace}"
+        (codex_home / "config.toml").write_text(
+            "[marketplaces.personal]\n"
+            "source_type = 'local'\n"
+            f"source = '{marketplace_source}'\n",
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(cached_plugin / "scripts" / LAUNCHER.name),
+                "--bootstrap-status",
+                "--json",
+            ],
+            env={**os.environ, "CODEX_HOME": str(codex_home)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["runtime_source"], "marketplace-repo-venv-exe")
+        self.assertTrue(Path(status["runtime_path"]).samefile(runtime))
 
 
 @unittest.skipUnless(os.name == "nt", "Release packaging is Windows-only")

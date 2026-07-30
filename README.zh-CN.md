@@ -117,7 +117,7 @@ python -m venv .venv
 .\scripts\package-release.ps1 -SkipBuild
 ```
 
-源码插件不提交 `runtime-bootstrap.json`。启动器会从插件目录向上找到本仓库 `pyproject.toml`，只使用仓库 `.venv`。发布产物为：
+源码插件不提交 `runtime-bootstrap.json`。直接从仓库运行时，启动器向上查找 `pyproject.toml`；安装进 Codex 缓存后，启动器从 `config.toml` 中已登记的本地 marketplace 路径反查源码仓库。两种情况都只使用该仓库 `.venv`，无需配置 `PATH`。发布产物为：
 
 - `ctxgit-0.2.0-windows-x64.exe`
 - `codex-thread-context-0.2.0.zip`

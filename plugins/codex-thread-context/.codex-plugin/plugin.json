@@ -1,6 +1,6 @@
 {
   "name": "codex-thread-context",
-  "version": "0.2.0+codex.20260730014915",
+  "version": "0.2.0+codex.20260730061806",
   "description": "Merge a Codex child task directly into its recorded parent from chat.",
   "author": {
     "name": "ctxgit contributors"

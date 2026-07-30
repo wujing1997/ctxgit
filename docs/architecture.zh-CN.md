@@ -96,7 +96,7 @@ SQLite 或文件写入失败时恢复父 rollout 和双方行；回滚本身失�
 
 发布插件只调用 `scripts/ctxgit-launcher.ps1`。发布版 `runtime-bootstrap.json` 固定版本、Windows x64、GitHub Release URL、大小和 SHA-256。启动器用跨进程文件锁协调并发冷启动，下载到唯一临时文件，验证后原子移动；每次运行前重验缓存，损坏文件先隔离。
 
-源码插件没有描述文件。启动器从插件根向上找项目名为 `ctxgit` 的 `pyproject.toml`，只使用该仓库 `.venv`。发布模式和开发模式不会互相回退，也不使用全局 PATH。
+源码插件没有描述文件。直接运行时，启动器从插件根向上找项目名为 `ctxgit` 的 `pyproject.toml`；被 Codex 复制进缓存后，则从 `config.toml` 的对应本地 marketplace 路径定位同一个源码仓库。两条开发路径都要求缓存与源码插件版本完全一致，并且只使用仓库 `.venv`。发布模式和开发模式不会互相回退，也不使用全局 PATH。
 
 这里只借鉴了 Context Mode 的插件相对路径、自举、完整性检查、缓存修复和 doctor 思路；ctxgit 不安装全量 Hooks，也不启动 MCP。
 
